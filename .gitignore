@@ -27,17 +27,32 @@ _build/
 # 注意：*.spec 是手写的构建描述，若你需要保留请删除下面这行
 *.spec
 
-# ---- 运行时数据（绝不上传）----
+# ---- 运行时数据与脱敏门禁（绝不上传）----
 # 本程序运行时会写这些文件，它们可能含本机注册表原值等环境信息
 data/
 *.ico
 *.dll
+*.tmp
 backup*.json
+backup*.json*.corrupt
 backup*_history.jsonl
+ime-icon-backups.json
 _elev.json
 _elev.json.done
+_elev_*.json
+_elev_*.json.done
 diagnostics.txt
 _preview.ico
+
+# ---- 凭据与本地隐私配置 ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+.publish-guard.local.json
 
 # ---- 编辑器 / 系统 ----
 .vscode/

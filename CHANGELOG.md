@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.2.3
+
+- **修复 v1.2.2 打包版启动崩溃**：修复 `EXCLUDED_MODULES` 整包排除 `urllib` 导致 Python 3.12 打包版启动即报 `Failed to execute script 'pyi_rth_inspect' due to unhandled exception: No module named 'urllib'` 的问题；改为仅排除 `urllib` 网络请求子模块（`urllib.request` / `urllib.error` / `urllib.response` / `urllib.robotparser`），保留标准库间接依赖的纯字符串模块 `urllib.parse`
+- **新增打包防回归与冻结 EXE 自检门禁**：
+  - `scripts/build_release.py` 打包完成后自动执行冻结 EXE 无头自检（覆盖 Tcl/Tk 初始化、`ttk`/字体、`ImageTk` 预览渲染、ICO/PE 构建校验与 `--elevate-write` / `--elevate-restore` 外部载荷拒绝）及 `--windowed` 超时诊断
+  - 新增 `tests/test_packaging.py` 在隔离子进程通过 `sys.meta_path` 拦截全部排除模块模拟冻结导入，在 CI（Python 3.12）阶段即阻断误排回归
+- **安全加固与模块化整理**：
+  - 备份与还原完整保留无符号 32 位 `REG_DWORD`（`0..0xFFFFFFFF`，兼容内置输入法负资源 ID 补码）；`IconFile` 与 `IconIndex` 统一成对写入且半写失败自动回滚
+  - 备份损坏时自动转存 `.corrupt` 并阻断覆盖；路径收敛强制绝对路径，提权支持 Over-the-Shoulder UAC（`ProfileList` + NTFS 所有者 SID 校验）与随机载荷文件名；`peicon.py` 强化畸形/越界/可执行节对抗校验
+  - 按职责将主程序与安全测试拆分为小模块，并启用单文件体积门禁与隐私脱敏检查
+
 ## v1.2.2
 
 - **安装包大幅瘦身（约 -41%）**：通过 PyInstaller `--exclude-module` 剔除未依赖的重型第三方包与标准库模块，`ImeIconTool-win64.zip` 体积从约 32.4 MiB 降至约 19.1 MiB，下载与解压更轻快

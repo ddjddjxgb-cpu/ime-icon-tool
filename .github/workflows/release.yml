@@ -1,5 +1,8 @@
 name: release
 
+permissions:
+  contents: read
+
 env:
   PYTHONUTF8: "1"
   PYTHONIOENCODING: "utf-8"
@@ -11,18 +14,15 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "可选版本标签（例如 v1.2.1）"
+        description: "可选版本标签（例如 v1.2.1；留空则按无版本号试构建）"
         required: false
         default: ""
-
-permissions:
-  contents: write
 
 jobs:
   build-and-release:
     runs-on: windows-latest
-    env:
-      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v4
@@ -33,13 +33,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 校验并确定发布版本号
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ver = ""
+          if ($env:EVENT_NAME -eq "push") {
+            $ver = $env:REF_NAME.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $ver = $env:INPUT_VERSION.Trim()
+          }
+          if ($ver -ne "" -and $ver -notmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid version format: '$ver' (expected vX.Y.Z)"
+            exit 1
+          }
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: 安装构建与运行依赖
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install "pyinstaller>=5.0"
+          pip install "pyinstaller>=6.0"
 
-      - name: 测试并构建发布压缩包
+      - name: 测试并构建发布压缩包（含冻结 EXE 无头冒烟）
         run: python scripts/build_release.py
 
       - name: 上传构建产物（仅手动试构建）

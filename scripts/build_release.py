@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -39,19 +40,23 @@ RELEASE_NOTES_PATH = RELEASE_DIR / "RELEASE_NOTES.md"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 REPO_URL = "https://github.com/ddjddjxgb-cpu/ime-icon-tool"
 
-# 剔除本程序完全不依赖的第三方重型包与标准库模块，减小 --onedir 体积
+# 剔除本程序完全不依赖的第三方重型包与标准库模块，减小 --onedir 体积。
+# 注意：不可整包排除 "urllib"——Python 3.12 下 PyInstaller runtime hook
+# pyi_rth_inspect -> zipfile -> zipfile._path -> pathlib 会在顶层导入 urllib.parse
+# （纯字符串/URI 编码模块，不含任何网络通信能力），因此仅排除 urllib 网络子模块。
 EXCLUDED_MODULES = [
     # 第三方包
     "numpy", "scipy", "matplotlib", "pandas", "psutil", "charset_normalizer",
     "requests", "urllib3", "certifi", "setuptools", "pkg_resources", "pip",
     "wheel", "pytest", "PyQt5", "PyQt6", "PySide2", "PySide6", "wx",
     "olefile", "defusedxml", "cffi", "pycparser",
-    # 未使用标准库
+    # 未使用标准库（保留 urllib / urllib.parse，仅剔除网络请求子模块）
     "unittest", "pydoc", "doctest", "xmlrpc", "pdb", "bdb", "profile",
     "cProfile", "pstats", "timeit", "trace", "turtle", "turtledemo",
     "idlelib", "lib2to3", "ensurepip", "venv", "ftplib", "smtplib",
-    "imaplib", "poplib", "nntplib", "http", "urllib", "email", "ssl", "_ssl",
-    "webbrowser",
+    "imaplib", "poplib", "nntplib", "http",
+    "urllib.request", "urllib.error", "urllib.response", "urllib.robotparser",
+    "email", "ssl", "_ssl", "webbrowser",
 ]
 
 
@@ -76,12 +81,73 @@ def sha256_file(path: Path) -> str:
 def run_checks():
     run([sys.executable, "tests/test_security.py"])
     run([sys.executable, "tests/smoke_test.py"])
-    run([
-        sys.executable, "-m", "py_compile",
-        "src/ime_icon_tool.pyw",
-        "src/peicon.py",
-        "scripts/build_release.py",
-    ])
+    run([sys.executable, "scripts/check_file_size.py", "--all"])
+    py_files = sorted(
+        str(p.relative_to(ROOT))
+        for folder in ("src", "scripts", "tests")
+        for p in (ROOT / folder).glob("*")
+        if p.is_file() and p.suffix in (".py", ".pyw")
+    )
+    run([sys.executable, "-m", "py_compile", *py_files])
+
+
+_SELF_CHECK_HINTS = {
+    20: "模块导入失败（标准库、tkinter、Pillow 或业务模块缺失）",
+    21: "图标渲染、PE 构建或 ExtractIconExW 校验失败",
+    22: "提权 CLI 安全拒绝路径未按预期拦截",
+    23: "Tcl/Tk 初始化、ttk/字体或 ImageTk 预览渲染失败",
+}
+
+
+def verify_frozen_exe(exe_path: Path):
+    """对冻结后的 ImeIconTool.exe 执行无头 CLI/GUI 初始化冒烟校验（不写 HKLM、不污染用户目录）。"""
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+
+    def _run_frozen(args, timeout_sec):
+        cmd = [str(exe_path), *args]
+        print("+", " ".join(cmd), flush=True)
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=str(exe_path.parent),
+                env=env,
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"冻结 EXE 执行超时（{timeout_sec}s）：{' '.join(args)}。"
+                "在 --windowed 模式下，这通常意味着 PyInstaller runtime hook 或启动阶段抛出未捕获异常"
+                "并弹出阻塞式错误框（例如缺失被 --exclude-module 误排的标准库模块）。"
+            ) from exc
+
+    res_self = _run_frozen(["--self-check"], timeout_sec=30)
+    if res_self.returncode != 0:
+        hint = _SELF_CHECK_HINTS.get(res_self.returncode, "")
+        stderr_txt = res_self.stderr.decode("utf-8", errors="replace").strip()
+        detail = "；".join(p for p in (hint, stderr_txt) if p)
+        raise RuntimeError(f"冻结 EXE 无头自检失败（rc={res_self.returncode}）：{detail}")
+
+    res_missing = _run_frozen(["--elevate-write"], timeout_sec=15)
+    if res_missing.returncode != 4:
+        raise RuntimeError(
+            f"冻结 EXE 缺少提权载荷参数时未返回 rc=4（实际 rc={res_missing.returncode}）"
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        for flag in ("--elevate-write", "--elevate-restore"):
+            outside = Path(td) / f"_frozen_outside_{flag.lstrip('-').replace('-', '_')}.json"
+            res_cli = _run_frozen([flag, str(outside)], timeout_sec=15)
+            if res_cli.returncode != 4:
+                raise RuntimeError(
+                    f"冻结 EXE {flag} 未按预期拒绝外部载荷（期望 rc=4，实际 rc={res_cli.returncode}）"
+                )
+            if Path(str(outside) + ".done").exists():
+                raise RuntimeError(f"冻结 EXE {flag} 对被拒绝的外部路径生成了 .done 文件")
+
+    print("冻结 EXE 无头自检与提权 CLI 冒烟校验通过。", flush=True)
 
 
 def write_usage_txt(target_dir: Path, version: str):
@@ -204,7 +270,7 @@ def write_release_notes(version: str, zip_sha: str, exe_sha: str):
         "```\n\n"
         "## 适用环境与安全声明\n\n"
         "- 适用系统：**Windows 10 / 11（64 位）**\n"
-        "- 纯本地运行：源码不含任何网络库，不联网、不收集遥测数据，仅修改目标输入法剖面的 `IconFile` 与 `IconIndex`\n"
+        "- 纯本地运行：业务源码不含任何网络库，不联网、不收集遥测数据（打包运行时仅因 Python 标准库内部依赖保留纯字符串解析模块 `urllib.parse`，不含 `urllib.request`/`http`/`ssl` 等网络通信模块），仅修改目标输入法剖面的 `IconFile` 与 `IconIndex`\n"
         f"{compare_line}"
     )
     RELEASE_NOTES_PATH.write_text(notes, encoding="utf-8")
@@ -237,6 +303,7 @@ def build_exe(version: str):
     if not exe_path.is_file() or not internal_dir.is_dir():
         raise RuntimeError(f"PyInstaller 产物不完整：{APP_OUT}")
 
+    verify_frozen_exe(exe_path)
     write_usage_txt(APP_OUT, version)
 
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)

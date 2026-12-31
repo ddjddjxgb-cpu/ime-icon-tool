@@ -2,30 +2,14 @@
 """
 peicon.py —— 纯 Python 生成「图标宿主 DLL」，不依赖任何外部程序。
 
-为什么需要它
-------------
-要让 Windows 任务栏的输入指示器显示自定义图标，必须把图标作为资源
-内嵌到一个 PE 文件（DLL/EXE）里，然后让注册表 IconFile 指向该文件。
-原版靠外部工具 ResourceHacker 完成，但外部用户的机器上不会有这个程序，
-所以这里从零构造一个最小的 x64 PE 文件。
-
-生成的文件结构
---------------
+生成最小 x64 纯资源 PE32+（DLL）：
   DOS header + stub
-  PE signature + COFF header + Optional header (PE32+)
-  1 个节：.rsrc（资源）
+  PE signature + COFF header + Optional header (PE32+, Magic=0x20B)
+  1 个非可执行只读节：.rsrc（资源）
     RT_ICON (3)        —— 每个尺寸一个，原始图像数据（PNG 或 DIB）
     RT_GROUP_ICON (14) —— 图标组目录（GRPICONDIR），指向上面的 RT_ICON
 
-刻意保持极简：无代码、无导入表、无重定位。资源型 DLL 是 Windows 支持的正规形态。
-
-正确性判据（由调用方 verify 校验，不靠"看起来对"）
---------------------------------------------------
-  1. PE machine == 0x8664 (x64)
-  2. RT_GROUP_ICON 数量 == 1
-  3. RT_ICON 数量 == 图标尺寸数
-  4. ExtractIconExW(path, -1) == 1
-  5. ExtractIconExW(path, 0) 返回有效 HICON
+无代码、无入口点、无导入表、无 TLS、无可执行节。
 """
 import os
 import struct
@@ -33,11 +17,19 @@ import sys
 import tempfile
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
+IMAGE_FILE_DLL = 0x2000
+IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x20B
+IMAGE_SCN_CNT_CODE = 0x00000020
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
 RT_ICON = 3
 RT_GROUP_ICON = 14
 SECTION_ALIGNMENT = 0x1000
 FILE_ALIGNMENT = 0x200
 IMAGE_BASE = 0x180000000
+
+MAX_ICO_COUNT = 256
+MAX_ICO_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_PE_SECTIONS = 16
 
 
 def _align(v, a):
@@ -47,63 +39,103 @@ def _align(v, a):
 def parse_ico(data):
     """把 .ico 拆成 [(entry_dict, blob_bytes), ...]。
 
-    ICO 头 6 字节：reserved(2) type(2) count(2)
-    之后每个 ICONDIRENTRY 16 字节：
-      width(1) height(1) colorcount(1) reserved(1) planes(2) bitcount(2)
-      bytesInRes(4) imageOffset(4)
+    包含完整的头校验、边界校验与切片重叠/放大护栏。
     """
-    if len(data) < 6:
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ValueError("ICO 输入必须是字节流")
+    raw = bytes(data)
+    total_len = len(raw)
+    if total_len < 6:
         raise ValueError("文件太小，不是有效的 ICO")
-    reserved, typ, count = struct.unpack_from("<HHH", data, 0)
+    reserved, typ, count = struct.unpack_from("<HHH", raw, 0)
+    if reserved != 0:
+        raise ValueError("ICO 保留字段非法（reserved=%d）" % reserved)
     if typ != 1:
         raise ValueError("不是图标文件（type=%d）" % typ)
-    if count <= 0:
-        raise ValueError("图标文件里没有任何图像")
-    if len(data) < 6 + count * 16:
+    if count <= 0 or count > MAX_ICO_COUNT:
+        raise ValueError("图标数量非法（count=%d）" % count)
+    dir_end = 6 + count * 16
+    if total_len < dir_end:
         raise ValueError("ICO 目录不完整")
 
     out = []
+    intervals = []
+    sum_bytes = 0
     for i in range(count):
         o = 6 + i * 16
-        w, h, cc, rsv, planes, bpp, nbytes, off = struct.unpack_from("<BBBBHHII", data, o)
-        if off + nbytes > len(data):
+        w, h, cc, _rsv, planes, bpp, nbytes, off = struct.unpack_from(
+            "<BBBBHHII", raw, o
+        )
+        if nbytes <= 0:
+            raise ValueError("第 %d 个图像数据长度不能为 0" % i)
+        if off < dir_end:
+            raise ValueError("第 %d 个图像偏移侵入 ICO 目录区（off=%d）" % (i, off))
+        if off > total_len or nbytes > total_len - off:
             raise ValueError("第 %d 个图像数据越界" % i)
-        out.append((dict(w=w or 256, h=h or 256, colorcount=cc, planes=planes,
-                         bpp=bpp, bytes=nbytes), data[off:off + nbytes]))
+        sum_bytes += nbytes
+        if sum_bytes > total_len or sum_bytes > MAX_ICO_TOTAL_BYTES:
+            raise ValueError("ICO 图像数据存在放大或超限异常")
+        intervals.append((off, off + nbytes))
+        out.append((
+            dict(
+                w=w or 256,
+                h=h or 256,
+                colorcount=cc,
+                planes=planes,
+                bpp=bpp,
+                bytes=nbytes,
+            ),
+            raw[off:off + nbytes],
+        ))
+
+    intervals.sort()
+    for prev_end, (cur_start, _cur_end) in zip(
+        (iv[1] for iv in intervals[:-1]), intervals[1:]
+    ):
+        if cur_start < prev_end:
+            raise ValueError("ICO 图像数据区存在重叠切片")
+
     return out
 
 
 def make_group_icon(entries, first_icon_id=1):
-    """构造 GRPICONDIR（RT_GROUP_ICON 的内容）。
+    """构造 GRPICONDIR（RT_GROUP_ICON 的内容）。"""
+    if not entries or len(entries) > 0xFFFF:
+        raise ValueError("图标组条目数量非法：%d" % len(entries))
+    if (
+        isinstance(first_icon_id, bool)
+        or not isinstance(first_icon_id, int)
+        or first_icon_id < 1
+        or first_icon_id + len(entries) - 1 > 0xFFFF
+    ):
+        raise ValueError("RT_ICON 资源编号越界（上限 65535）")
 
-    结构与 .ico 的 ICONDIR 类似，但每项末尾是 WORD nID（RT_ICON 的编号），
-    而不是图像在文件中的偏移。
-    """
     buf = bytearray()
     buf += struct.pack("<HHH", 0, 1, len(entries))
     for i, (meta, _blob) in enumerate(entries):
         iid = first_icon_id + i
-        buf += struct.pack("<BBBBHHIH",
-                           meta["w"] if meta["w"] < 256 else 0,
-                           meta["h"] if meta["h"] < 256 else 0,
-                           meta["colorcount"], 0,
-                           meta["planes"], meta["bpp"],
-                           meta["bytes"], iid)
+        nbytes = meta["bytes"]
+        if not (0 < nbytes <= 0xFFFFFFFF):
+            raise ValueError("图标字节长度越界：%r" % (nbytes,))
+        buf += struct.pack(
+            "<BBBBHHIH",
+            meta["w"] if meta["w"] < 256 else 0,
+            meta["h"] if meta["h"] < 256 else 0,
+            meta["colorcount"] & 0xFF,
+            0,
+            meta["planes"] & 0xFFFF,
+            meta["bpp"] & 0xFFFF,
+            nbytes,
+            iid,
+        )
     return bytes(buf)
 
-
-# --------------------------------------------------------------------------
-# 资源目录构造
-# --------------------------------------------------------------------------
 
 def _build_rsrc(tree):
     """tree = {type_id: {name_id: {lang_id: blob_bytes}}}
 
-    目录层级（与可用实现一致，实测必要）：
-        root  ──type──▶ 类型目录 ──name──▶ 名称目录 ──lang──▶ IMAGE_RESOURCE_DATA_ENTRY ──▶ blob
-
-    注意：名称目录条目的「名字」就是语言 ID，且直接指向数据项（最高位不置 1）。
-    若再多建一层独立的语言目录，ExtractIconExW(path, 0) 会取不到 HICON。
+    目录层级：
+        root ─type─▶ 类型目录 ─name─▶ 名称目录 ─lang─▶ IMAGE_RESOURCE_DATA_ENTRY ─▶ blob
     """
     types = sorted(tree)
 
@@ -111,7 +143,7 @@ def _build_rsrc(tree):
     name_off = {}
     data_off = {}
 
-    pos = 16 + 8 * len(types)                       # root
+    pos = 16 + 8 * len(types)
     for t in types:
         type_off[t] = pos
         pos += 16 + 8 * len(tree[t])
@@ -136,7 +168,6 @@ def _build_rsrc(tree):
     buf = bytearray(pos)
 
     def put_dir(off, count):
-        # Characteristics/TimeDateStamp/Major/Minor/NumberOfNamedEntries/NumberOfIdEntries
         struct.pack_into("<IIHHHH", buf, off, 0, 0, 0, 0, 0, count)
 
     def put_entry(off, name, value):
@@ -157,14 +188,12 @@ def _build_rsrc(tree):
             langs = sorted(tree[t][n])
             put_dir(name_off[(t, n)], len(langs))
             for i, lg in enumerate(langs):
-                # 语言 ID 作为条目名；偏移直接指向数据项（不置最高位）
                 put_entry(name_off[(t, n)] + 16 + i * 8, lg, data_off[(t, n, lg)])
 
     for t in types:
         for n in sorted(tree[t]):
             for lg in sorted(tree[t][n]):
                 blob = tree[t][n][lg]
-                # OffsetToData(RVA) 由 build_icon_dll 回填；此处先写 size/codepage/reserved
                 struct.pack_into("<IIII", buf, data_off[(t, n, lg)], 0, len(blob), 0, 0)
                 buf[blob_off[(t, n, lg)]:blob_off[(t, n, lg)] + len(blob)] = blob
 
@@ -172,16 +201,9 @@ def _build_rsrc(tree):
 
 
 def build_icon_dll(ico_bytes, group_id=1, lang_id=0):
-    """把 .ico 的内容打包成一个最小 x64 PE（DLL）。返回 bytes。
-
-    lang_id 默认 0（中性语言），与 ResourceHacker 生成的可用样本一致。
-    **但它不是成败关键**：在目录层级正确的前提下，实测 0x0 / 0x409 / 0x804
-    三种语言都能被 ExtractIconEx 正常解析。真正必须的是 `_build_rsrc` 里的层级。
-    """
+    """把 .ico 的内容打包成一个最小 x64 纯资源 PE（DLL）。返回 bytes。"""
     entries = parse_ico(ico_bytes)
-    icons = {}
-    for i, (_meta, blob) in enumerate(entries):
-        icons[i + 1] = blob
+    icons = {i + 1: blob for i, (_meta, blob) in enumerate(entries)}
     group = make_group_icon(entries, first_icon_id=1)
 
     tree = {
@@ -190,58 +212,64 @@ def build_icon_dll(ico_bytes, group_id=1, lang_id=0):
     }
     rsrc, rsrc_size, blob_off, data_off = _build_rsrc(tree)
 
-    # ---- 计算各段
     dos = bytearray(64)
     dos[0:2] = b"MZ"
-    # 标准 14 字节 DOS stub
-    stub = bytes([0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09,
-                  0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21])
-    # e_lfanew 必须指向 PE 签名，即 DOS 头 + stub 之后
+    stub = bytes([
+        0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09,
+        0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21,
+    ])
     struct.pack_into("<I", dos, 0x3C, len(dos) + len(stub))
     headers = bytes(dos) + stub + b"PE\x00\x00"
 
     num_sections = 1
-    opt_size = 240                                  # PE32+ 标准可选头长度
-    coff = struct.pack("<HHIIIHH",
-                       IMAGE_FILE_MACHINE_AMD64, num_sections, 0, 0, 0,
-                       opt_size, 0x2022)            # DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    opt_size = 240
+    coff = struct.pack(
+        "<HHIIIHH",
+        IMAGE_FILE_MACHINE_AMD64,
+        num_sections,
+        0,
+        0,
+        0,
+        opt_size,
+        0x2022,  # DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    )
 
     size_of_headers = _align(len(headers) + 20 + opt_size + 40, FILE_ALIGNMENT)
     rsrc_rva = _align(size_of_headers, SECTION_ALIGNMENT)
     rsrc_raw = _align(rsrc_size, FILE_ALIGNMENT)
     size_of_image = _align(rsrc_rva + rsrc_size, SECTION_ALIGNMENT)
 
-    # 资源数据项里的 RVA 需要真实值，回填
     rsrc = bytearray(rsrc)
     for key, off in data_off.items():
         struct.pack_into("<I", rsrc, off, rsrc_rva + blob_off[key])
 
     optional = bytearray()
-    # Magic, MajorLinker, MinorLinker, SizeOfCode, SizeOfInitializedData,
-    # SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode   -> 24 字节
-    optional += struct.pack("<HBBIIIII", 0x20B, 14, 0, 0, rsrc_raw, 0, 0, 0)
+    optional += struct.pack(
+        "<HBBIIIII",
+        IMAGE_NT_OPTIONAL_HDR64_MAGIC, 14, 0, 0, rsrc_raw, 0, 0, 0,
+    )
     optional += struct.pack("<Q", IMAGE_BASE)
     optional += struct.pack("<II", SECTION_ALIGNMENT, FILE_ALIGNMENT)
     optional += struct.pack("<HHHHHH", 6, 0, 0, 0, 6, 0)
-    optional += struct.pack("<I", 0)                # Win32VersionValue
+    optional += struct.pack("<I", 0)
     optional += struct.pack("<II", size_of_image, size_of_headers)
-    optional += struct.pack("<I", 0)                # CheckSum
-    optional += struct.pack("<HH", 3, 0x0160)       # Subsystem=CUI, DllCharacteristics
-    # StackReserve / StackCommit / HeapReserve / HeapCommit
+    optional += struct.pack("<I", 0)
+    optional += struct.pack("<HH", 3, 0x0160)
     optional += struct.pack("<QQQQ", 0x100000, 0x1000, 0x100000, 0x1000)
-    optional += struct.pack("<II", 0, 16)           # LoaderFlags, NumberOfRvaAndSizes
+    optional += struct.pack("<II", 0, 16)
     dirs = [(0, 0)] * 16
-    dirs[2] = (rsrc_rva, rsrc_size)                 # RESOURCE
+    dirs[2] = (rsrc_rva, rsrc_size)
     for rva, size in dirs:
         optional += struct.pack("<II", rva, size)
-    assert len(optional) == opt_size, len(optional)
+    if len(optional) != opt_size:
+        raise RuntimeError("PE 可选头长度异常：%d" % len(optional))
 
     sect = bytearray(40)
     sect[0:8] = b".rsrc\x00\x00\x00"
     struct.pack_into("<IIII", sect, 8, rsrc_size, rsrc_rva, rsrc_raw, size_of_headers)
-    struct.pack_into("<II", sect, 24, 0, 0)         # relocs/linenums 指针
-    struct.pack_into("<HH", sect, 32, 0, 0)         # 数量
-    struct.pack_into("<I", sect, 36, 0x40000040)    # INITIALIZED_DATA | READ
+    struct.pack_into("<II", sect, 24, 0, 0)
+    struct.pack_into("<HH", sect, 32, 0, 0)
+    struct.pack_into("<I", sect, 36, 0x40000040)  # INITIALIZED_DATA | READ
 
     out = bytearray()
     out += headers
@@ -253,18 +281,13 @@ def build_icon_dll(ico_bytes, group_id=1, lang_id=0):
     out += bytes(rsrc)
     if len(out) < size_of_headers + rsrc_raw:
         out += b"\x00" * (size_of_headers + rsrc_raw - len(out))
-
     return bytes(out)
 
 
-# --------------------------------------------------------------------------
-# 静态结构自检
-# --------------------------------------------------------------------------
-
 def check_pe(data):
-    """对生成的字节流做静态结构自检，返回 (ok, [消息])。
+    """对宿主 DLL 字节流做静态结构与纯资源不变量校验，返回 (ok, [消息])。
 
-    任何一项致命问题都会立即中止后续解析（否则对损坏数据做 unpack 会抛异常）。
+    任何截断、越界或畸形输入均返回 (False, [...])，永不抛出未捕获 struct.error。
     """
     msgs = []
 
@@ -275,53 +298,132 @@ def check_pe(data):
         msgs.append("FAIL " + m)
         raise _Stop
 
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return False, ["FAIL 输入不是字节流"]
+    raw = bytes(data)
+    total_len = len(raw)
+
+    def need(offset, length, label):
+        if offset < 0 or length < 0 or offset > total_len or length > total_len - offset:
+            fail(label)
+
     try:
-        if len(data) < 0x40 or data[:2] != b"MZ":
+        need(0, 0x40, "缺少 MZ 头")
+        if raw[:2] != b"MZ":
             fail("缺少 MZ 头")
-        e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-        if data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+        if e_lfanew < 0x40:
+            fail("e_lfanew 偏移非法（0x%X）" % e_lfanew)
+        need(e_lfanew, 4 + 20, "PE/COFF 头截断")
+        if raw[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
             fail("缺少 PE 签名")
 
         coff = e_lfanew + 4
-        machine, _nsec = struct.unpack_from("<HH", data, coff)
+        machine, nsec, _ts, _sym, _nsym, opt_size, chars = struct.unpack_from(
+            "<HHIIIHH", raw, coff
+        )
         if machine != IMAGE_FILE_MACHINE_AMD64:
             fail("machine 不是 0x8664（实际 0x%X）" % machine)
         msgs.append("OK   machine = 0x8664 (x64)")
 
-        opt_size = struct.unpack_from("<H", data, coff + 16)[0]
-        chars = struct.unpack_from("<H", data, coff + 18)[0]
-        if chars & 0x2000:
-            msgs.append("OK   IMAGE_FILE_DLL 已设置")
-        else:
-            msgs.append("WARN 未设置 IMAGE_FILE_DLL")
+        if not (chars & IMAGE_FILE_DLL):
+            fail("未设置 IMAGE_FILE_DLL")
+        msgs.append("OK   IMAGE_FILE_DLL 已设置")
 
-        dir_off = e_lfanew + 4 + 20 + 112 + 2 * 8    # DataDirectory[2] = RESOURCE
-        rva, size = struct.unpack_from("<II", data, dir_off)
-        if rva == 0 or size == 0:
-            fail("资源目录为空")
+        if nsec < 1 or nsec > MAX_PE_SECTIONS:
+            fail("节数量非法（%d）" % nsec)
+        if opt_size < 136:
+            fail("可选头长度不足（%d）" % opt_size)
+        opt = coff + 20
+        need(opt, opt_size, "可选头截断")
+
+        magic = struct.unpack_from("<H", raw, opt)[0]
+        if magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC:
+            fail("可选头 Magic 不是 PE32+（0x%X）" % magic)
+        size_of_code = struct.unpack_from("<I", raw, opt + 4)[0]
+        if size_of_code != 0:
+            fail("纯资源 DLL 的 SizeOfCode 必须为 0（实际 %d）" % size_of_code)
+        entry_point = struct.unpack_from("<I", raw, opt + 16)[0]
+        if entry_point != 0:
+            fail("纯资源 DLL 的 AddressOfEntryPoint 必须为 0（实际 0x%X）" % entry_point)
+
+        num_dirs = struct.unpack_from("<I", raw, opt + 108)[0]
+        if num_dirs < 3 or opt_size < 112 + 3 * 8:
+            fail("DataDirectory 缺少资源表项")
+
+        # 纯资源 DLL 不应包含导入表或 TLS 回调
+        for idx_dir, label in ((1, "导入表"), (9, "TLS 表")):
+            if num_dirs > idx_dir and opt_size >= 112 + (idx_dir + 1) * 8:
+                d_rva, d_sz = struct.unpack_from("<II", raw, opt + 112 + idx_dir * 8)
+                if d_rva != 0 or d_sz != 0:
+                    fail("纯资源 DLL 不允许包含%s" % label)
+
+        rva, size = struct.unpack_from("<II", raw, opt + 112 + 2 * 8)
+        if rva == 0 or size < 16:
+            fail("资源目录为空或过小")
         msgs.append("OK   资源目录 rva=0x%X size=%d" % (rva, size))
 
-        sec = e_lfanew + 4 + 20 + opt_size          # 第一个节头
-        s_vsize, s_rva, _s_raw, s_ptr = struct.unpack_from("<IIII", data, sec + 8)
-        base = s_ptr + (rva - s_rva)
+        sec_table = opt + opt_size
+        need(sec_table, nsec * 40, "节表截断")
 
-        def names_at(diroff):
-            # NumberOfIdEntries 位于目录头第 14 字节
-            # （前 12 字节是 Characteristics/TimeDateStamp/Major/Minor/NumberOfNamedEntries）
-            cnt = struct.unpack_from("<H", data, base + diroff + 14)[0]
+        rsrc_base = None
+        for i in range(nsec):
+            sec = sec_table + i * 40
+            s_vsize, s_rva, s_raw, s_ptr = struct.unpack_from("<IIII", raw, sec + 8)
+            s_chars = struct.unpack_from("<I", raw, sec + 36)[0]
+            if s_chars & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE):
+                fail("检测到可执行或代码节（characteristics=0x%X）" % s_chars)
+            if s_raw > 0:
+                need(s_ptr, s_raw, "节原始数据越界")
+            if rva >= s_rva and s_raw > 0:
+                delta = rva - s_rva
+                if delta <= s_raw and size <= s_raw - delta:
+                    rsrc_base = s_ptr + delta
+
+        if rsrc_base is None:
+            fail("资源目录 RVA 不在合法节范围内（可能存在负偏移或越界）")
+        need(rsrc_base, size, "资源目录原始数据越界")
+
+        def read_dir(diroff):
+            if diroff < 0 or diroff > size - 16:
+                fail("资源目录偏移越界（0x%X）" % diroff)
+            named_cnt, id_cnt = struct.unpack_from("<HH", raw, rsrc_base + diroff + 12)
+            if named_cnt != 0:
+                fail("纯资源 DLL 不允许命名资源条目（NumberOfNamedEntries=%d）" % named_cnt)
+            entries_end = diroff + 16 + id_cnt * 8
+            if entries_end > size:
+                fail("资源目录条目表越界")
             out = []
-            for i in range(cnt):
-                nm, off = struct.unpack_from("<II", data, base + diroff + 16 + i * 8)
+            for j in range(id_cnt):
+                nm, off = struct.unpack_from("<II", raw, rsrc_base + diroff + 16 + j * 8)
                 out.append((nm, off))
             return out
 
         counts = {}
-        for nm, off in names_at(0):
-            if off & 0x80000000:
-                counts[nm] = struct.unpack_from(
-                    "<H", data, base + (off & 0x7FFFFFFF) + 14)[0]
-        msgs.append("OK   资源类型数 = %d" % len(names_at(0)))
+        root_entries = read_dir(0)
+        for nm, off in root_entries:
+            if not (off & 0x80000000):
+                fail("根资源条目未指向类型子目录")
+            name_entries = read_dir(off & 0x7FFFFFFF)
+            counts[nm] = len(name_entries)
+            for _nid, noff in name_entries:
+                if not (noff & 0x80000000):
+                    fail("类型子目录条目未指向名称子目录")
+                lang_entries = read_dir(noff & 0x7FFFFFFF)
+                if not lang_entries:
+                    fail("名称子目录缺少语言数据项")
+                for _lid, doff in lang_entries:
+                    if doff & 0x80000000:
+                        fail("语言条目包含多余子目录层级")
+                    if doff < 0 or doff > size - 16:
+                        fail("资源数据项偏移越界")
+                    data_rva, data_sz = struct.unpack_from(
+                        "<II", raw, rsrc_base + doff
+                    )
+                    if data_rva < rva or data_sz == 0 or (data_rva - rva) + data_sz > size:
+                        fail("资源数据 RVA/长度越界")
 
+        msgs.append("OK   资源类型数 = %d" % len(root_entries))
         ng = counts.get(RT_GROUP_ICON)
         if ng != 1:
             fail("RT_GROUP_ICON 数量应为 1，实际 %s" % ng)
@@ -333,6 +435,8 @@ def check_pe(data):
         msgs.append("OK   RT_ICON 数量 = %d" % ni)
     except _Stop:
         pass
+    except (struct.error, IndexError, ValueError, TypeError) as e:
+        msgs.append("FAIL PE 结构解析异常：%s" % e)
 
     ok = not any(m.startswith("FAIL") for m in msgs)
     return ok, msgs

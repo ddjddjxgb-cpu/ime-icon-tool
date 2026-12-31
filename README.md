@@ -58,7 +58,7 @@ python src\ime_icon_tool.pyw
 
 ```bat
 pip install -r requirements.txt
-pip install pyinstaller
+pip install "pyinstaller>=6.0"
 python scripts\build_release.py
 ```
 
@@ -85,7 +85,7 @@ python scripts\build_release.py
 
 ### 2. 有可能需要注销重登才能看到新图标
 
-Windows 对任务栏图标有缓存。程序里有个「刷新图标」按钮（只重启输入法宿主
+Windows 对任务栏图标有缓存。程序里有个「刷新任务栏」按钮（只重启输入法宿主
 `ctfmon.exe`，**不会关你的窗口、不会动桌面**）。
 
 如果刷新后还没变，**注销后重新登录一定能生效**。
@@ -119,7 +119,7 @@ Windows 对任务栏图标有缓存。程序里有个「刷新图标」按钮（
 | **写入前校验** | 目标文件必须是合法 x64 PE，且恰好含 1 个 `RT_GROUP_ICON`，并用系统 API `ExtractIconExW` 复核能取出图标 |
 | **提权后二次校验** | 提权进程**不盲信**传入的数据，要求载荷 JSON 本身也位于数据目录内，并重新校验路径与剖面键前缀 |
 | **不经过 shell** | 提权动作是程序内的固定分支，不拼装命令行、不调用 `cmd`/`reg.exe` |
-| **不联网** | 源码中不含任何网络库。可断网使用 |
+| **不联网** | 业务源码不含任何网络库，不发起任何网络连接。可断网使用 |
 | **不收集数据** | 无账号、无遥测、无设备指纹 |
 | **强制备份** | 写注册表前必须按剖面分别备份原值、**数据类型**（`REG_SZ` / `REG_EXPAND_SZ`）与 `IconIndex`，支持全量导出与受限导入 |
 | **只改图标两值** | 只碰目标剖面的 `IconFile` 与 `IconIndex` 两个值，其余值一律不动 |
@@ -164,19 +164,11 @@ HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}\LanguageProfile\{LANG}\{GUID}
 
 ### `IconIndex` 的语义
 
-`IconIndex` 是文件内 `RT_GROUP_ICON` 资源的**枚举序号（0 基）**，不是资源 ID。
-本程序生成的 DLL 只含一个图标组，所以 `IconIndex = 0` 必然命中。
-
-<details>
-<summary>三条验证依据（点开）</summary>
-
-| 证据 | 内容 |
-|---|---|
-| 分布 | `ResourceDll.dll` 内组 ID 恰为 `[1,2,3,4,5]`，引用它的 5 个微软输入法 `IconIndex` 恰为 `0,1,2,3,4` |
-| 计数 | `ExtractIconExW(path, -1)` 在多个测试文件中恰好等于**组的数量**（shell32=335、IMJPTIP=79、imkrtip=14），而非最大 ID |
-| 反证 | `FindResourceW(RT_GROUP_ICON, 0)` 在两个 DLL 中均返回「不存在」，证明按数字 ID 解释是错的 |
-
-</details>
+Windows 按有符号 32 位整数解释 `REG_DWORD` 中的 `IconIndex`：非负值是文件内
+`RT_GROUP_ICON` 资源的**枚举序号（0 基）**，负值（无符号 `0x80000000..0xFFFFFFFF`，
+如内置 `TableTextService.dll` 的 `4294967278`～`4294967286`）的绝对值表示资源数字 ID。
+本程序生成的宿主 DLL 只含一个图标组，写入固定为 `IconIndex = 0`；备份与还原完整保留
+`0..0xFFFFFFFF` 全范围原值。详见 [`docs/REGISTRY.md`](docs/REGISTRY.md)。
 
 ### 为什么不用第三方工具生成 DLL
 
@@ -194,13 +186,24 @@ ime-icon-tool/
 │   ├── tests.yml           CI 自动测试与语法检查
 │   └── release.yml         Tag 发布自动构建 Release
 ├── scripts/
-│   └── build_release.py    本地与 CI 共用的打包发布脚本
+│   ├── build_release.py    本地与 CI 共用的打包发布脚本（含冻结 EXE 无头冒烟）
+│   └── check_file_size.py  单文件体积门禁脚本
 ├── src/
-│   ├── ime_icon_tool.pyw   主程序（GUI + 注册表 + 提权）
-│   └── peicon.py           纯 Python 生成图标宿主 PE 文件
+│   ├── ime_icon_tool.pyw   主程序统一入口（GUI + 提权 CLI）
+│   ├── ime_core.py         常量、路径收敛、原子 IO 与注册表读写
+│   ├── ime_icon.py         字体探测、图标渲染、宿主 DLL 校验与清理
+│   ├── ime_backup.py       原始备份持久化、损坏隔离、导出与受限导入
+│   ├── ime_win32.py        ShellExecuteExW、NTFS SID、OTS UAC 与 ctfmon 刷新
+│   ├── ime_elevate.py      提权载荷校验、自举子进程调度与 CLI 入口
+│   ├── ime_gui.py          Tkinter 三步向导外壳（联动 ime_gui_steps / ime_gui_actions）
+│   └── peicon.py           纯 Python 构造与校验 x64 纯资源图标宿主 DLL
 ├── tests/
-│   ├── test_security.py    安全控制与核心功能验收测试
-│   └── smoke_test.py       真机冒烟测试（枚举 / 推导 / 端到端生成）
+│   ├── test_security.py    统一安全与回归验收入口
+│   ├── test_core_security.py      输入/路径收敛/提权校验/OTS UAC/AST 静态检查
+│   ├── test_peicon_security.py    样式像素与 PE/ICO 对抗样本测试
+│   ├── test_backup_and_registry.py 备份损坏保护与隔离 HKCU 端到端回归
+│   ├── test_packaging.py          打包排除清单与 runtime hook 依赖防回归
+│   └── smoke_test.py       真机只读冒烟测试（枚举 / 推导 / 临时目录端到端生成）
 ├── docs/
 │   ├── DESIGN.md           设计文档：用户、场景、取舍
 │   ├── REGISTRY.md         注册表机制与实测记录

@@ -1,5 +1,8 @@
 name: tests
 
+permissions:
+  contents: read
+
 env:
   PYTHONUTF8: "1"
   PYTHONIOENCODING: "utf-8"
@@ -33,8 +36,9 @@ jobs:
       - name: 冒烟测试（枚举 / 推导 / 端到端生成）
         run: python tests/smoke_test.py
 
-      - name: 语法检查
+      - name: 文件体积门禁与语法检查
+        shell: pwsh
         run: |
-          python -m py_compile src/ime_icon_tool.pyw
-          python -m py_compile src/peicon.py
-          python -m py_compile scripts/build_release.py
+          python scripts/check_file_size.py --all
+          $files = Get-ChildItem -Path src, scripts, tests -File | Where-Object { $_.Extension -in '.py', '.pyw' } | ForEach-Object { $_.FullName }
+          python -m py_compile $files
